@@ -1,0 +1,193 @@
+// Zephyra local API. Run with Node 22+ using: node server.mjs
+import { createServer } from 'node:http'
+import { pathToFileURL } from 'node:url'
+
+const weather = 'https://api.open-meteo.com/v1/forecast'
+const air = 'https://air-quality-api.open-meteo.com/v1/air-quality'
+const city = {latitude:12.9716, longitude:77.5946, timezone:'Asia/Kolkata'}
+// Order must match the six locations in LiveMap.jsx.
+const map = {
+  latitude:'12.9763,12.9698,13.0354,12.9250,12.8452,13.0250',
+  longitude:'77.5929,77.7500,77.5988,77.5938,77.6602,77.5400',
+  timezone:city.timezone
+}
+const pollutants='us_aqi,pm2_5,pm10,nitrogen_dioxide,ozone'
+const routes = new Map([
+  ['/api/weather',[weather,{
+    ...city,forecast_days:7,
+    current:'temperature_2m,relative_humidity_2m,apparent_temperature,precipitation,rain,weather_code,wind_speed_10m,wind_direction_10m',
+    hourly:'weather_code,temperature_2m,precipitation_probability,uv_index,wind_speed_10m,relative_humidity_2m',
+    daily:'temperature_2m_max,temperature_2m_min,uv_index_max,precipitation_probability_max,sunrise,sunset'
+  }]],
+  ['/api/overview',[weather,{
+    ...city,forecast_hours:24,
+    current:'temperature_2m,apparent_temperature,relative_humidity_2m,wind_speed_10m',
+    hourly:'temperature_2m,weather_code,uv_index,precipitation_probability'
+  }]],
+  ['/api/air-quality',[air,{...city,forecast_hours:24,current:pollutants,hourly:pollutants}]],
+  ['/api/map/weather',[weather,{...map,current:'temperature_2m,relative_humidity_2m,wind_speed_10m'}]],
+  ['/api/map/air',[air,{...map,current:'pm2_5'}]]
+])
+
+function valid(data,params) {
+  const rows=Array.isArray(data)?data:[data]
+  if(rows.length!==String(params.latitude).split(',').length) return false
+  return rows.every(item=>{
+    if(!item?.current?.time || !params.current.split(',').some(k=>Number.isFinite(item.current[k]))) return false
+    for(const group of ['hourly','daily']){
+      if(!params[group]) continue
+      const series=item[group]
+      if(!Array.isArray(series?.time)||!series.time.length) return false
+      if(!params[group].split(',').every(k=>Array.isArray(series[k])&&series[k].length===series.time.length)) return false
+    }
+    return true
+  })
+}
+
+const activities = [
+  {name:'Jogging', ideal:20, wind:22, rain:30, hours:1},
+  {name:'Cycling', ideal:22, wind:18, rain:25, hours:1},
+  {name:'Drying clothes', ideal:31, wind:28, rain:15, hours:2, drying:true},
+  {name:'Gardening', ideal:24, wind:24, rain:35, hours:1}
+]
+const local = ms => new Date(ms + 330*60000).toISOString().slice(0,23)
+const fieldTime = (d,h) => d+'T'+String(h).padStart(2,'0')+':00'
+
+function rank(h, day, a, now) {
+  const candidates = []
+  let missing = false
+  let remaining = 0
+  for (let start=a.drying?8:6; start+a.hours <= (a.drying?18:20); start++) {
+    if (fieldTime(day,start)+':00.000' < now) continue
+    remaining++
+    const hours = []
+    for (let t=start; t<start+a.hours; t++) {
+      const i = h.time.indexOf(fieldTime(day,t))
+      // Rain probability covers the hour ending at the forecast timestamp.
+      const end = h.time.indexOf(fieldTime(day,t+1))
+      if (i < 0 || end < 0) { missing = true; break }
+      const temp = h.temperature_2m?.[i]
+      const rain = h.precipitation_probability?.[end]
+      const wind = h.wind_speed_10m?.[i]
+      const uv = h.uv_index?.[i]
+      if (![temp,rain,wind,uv].every(Number.isFinite) || rain<0 || rain>100 || wind<0 || uv<0) {
+        missing = true
+        break
+      }
+      if (rain>a.rain || wind>a.wind || (a.drying ? temp<20 : temp>32 || uv>5)) break
+      const loss = a.drying
+        ? rain + 2*Math.max(0,31-temp) + Math.max(0,10-wind)
+        : rain + 2*Math.abs(temp-a.ideal) + 3*uv + wind/2
+      hours.push({temp,rain,wind,uv,loss})
+    }
+    if (hours.length !== a.hours) continue
+    const average = k => hours.reduce((sum,x)=>sum+x[k],0)/hours.length
+    const peak = k => Math.max(...hours.map(x=>x[k]))
+    candidates.push({start,end:start+a.hours,temp:Math.round(average('temp')*10)/10,
+      rain:peak('rain'),wind:peak('wind'),uv:peak('uv'),score:Math.max(0,Math.round(100-average('loss')))})
+  }
+  const best = []
+  for (const slot of candidates.sort((x,y)=>y.score-x.score || x.start-y.start)) {
+    if (best.every(x=>slot.start>=x.end || slot.end<=x.start)) best.push(slot)
+    if (best.length===3) break
+  }
+  return {best,missing,remaining}
+}
+
+function buildPlanner(data,location,time){
+  const current=local(time)
+  const h=data.hourly
+  const days=[...new Set(h.time.filter(t=>typeof t==='string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(t)).map(t=>t.slice(0,10)))]
+    .filter(day=>day>=current.slice(0,10)).sort().slice(0,7)
+  return {
+    location:{...city,...location}, generatedAt:new Date(time).toISOString(),
+    days:days.map(date=>({date,activities:Object.fromEntries(activities.map(a=>[a.name,rank(h,date,a,current)]))}))
+  }
+}
+
+
+export function createApi(request=fetch, now=Date.now){
+  const cache=new Map(), pending=new Map()
+  async function get(route, location){
+    const path=route+JSON.stringify(location)
+
+    const cached=cache.get(path)
+    if(cached && cached.expires>now()) return cached.body
+    if(pending.has(path)) return pending.get(path)
+    const work=(async()=>{
+      const [endpoint,defaults]=routes.get(route)
+      const params={...defaults,...location}
+      const response=await request(endpoint+'?'+new URLSearchParams(params),{
+        signal:AbortSignal.timeout(9000),redirect:'error'
+      })
+      if(!response.ok) throw Error('Provider unavailable')
+      const body=await response.json()
+      if(!valid(body,params)) throw Error('Incomplete response')
+      // Expire at the next five-minute boundary, including midnight IST.
+      const time=now()
+      if(cache.size>=128) cache.delete(cache.keys().next().value)
+      cache.set(path,{body,expires:time+300000-time%300000})
+      return body
+    })()
+    pending.set(path,work)
+    try{return await work}finally{pending.delete(path)}
+  }
+  return createServer(async(req,res)=>{
+    const send=(status,data)=>{
+      res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store'})
+      res.end(JSON.stringify(data))
+    }
+    try {
+      if(req.method!=='GET'){
+        res.setHeader('Allow','GET')
+        return send(405,{error:'Use GET'})
+      }
+      const [path,query='']=req.url.split(/\?(.*)/s)
+      const p=new URLSearchParams(query)
+      if(path==='/api/cities'){
+        const name=p.get('q')?.trim()
+        if(!name || name.length<2 || name.length>70 || p.size!==1)
+          return send(400,{error:'Enter 2–70 characters.'})
+        const params=new URLSearchParams({name,countryCode:'IN',count:8,language:'en'})
+        const response=await request('https://geocoding-api.open-meteo.com/v1/search?'+params,
+          {signal:AbortSignal.timeout(8000),redirect:'error'})
+        if(!response.ok) throw Error('Search unavailable')
+        const data=await response.json()
+        const results=(data.results??[]).filter(r=>r.country_code==='IN' && r.name &&
+          Number.isFinite(r.latitude) && Number.isFinite(r.longitude))
+          .map(r=>({name:r.name,state:r.admin1||'',district:r.admin2||'',latitude:r.latitude,longitude:r.longitude}))
+        return send(200,{results})
+      }
+      if(path==='/api/health') return send(200,{status:'ok',service:'Zephyra'})
+      if(path!=='/api/planner' && !routes.has(path)) return send(404,{error:'Unknown endpoint'})
+      let location={}
+      if(query){
+        const latitude=Number(p.get('latitude')), longitude=Number(p.get('longitude'))
+        if(path.startsWith('/api/map/') || p.size!==2 ||
+           !['latitude','longitude'].every(k=>/^-?\d{1,3}(\.\d{1,12})?$/.test(p.get(k))) ||
+           Math.abs(latitude)>90 || Math.abs(longitude)>180)
+          return send(400,{error:'Expected a valid latitude and longitude.'})
+        location={latitude,longitude}
+      }
+      if(path==='/api/weather' || path==='/api/planner'){
+        const data=await get('/api/weather',location)
+        const planner=buildPlanner(data,location,now())
+        return send(200,path==='/api/planner'?planner:{...data,planner})
+      }
+      send(200,await get(path,location))
+    } catch(error){
+      const timedOut=error.name==='TimeoutError'||error.name==='AbortError'
+      console.warn('Forecast request failed:',error.message)
+      send(timedOut?504:502,{error:timedOut?'Provider timed out':'Data unavailable'})
+    }
+  })
+}
+
+if(process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href){
+  const server=createApi()
+  server.on('error',e=>{
+    console.error(e.code==='EADDRINUSE'?'Port 4000 is in use. Check whether Zephyra is already running.':e.message)
+    process.exitCode=1
+  })
+  server.listen(4000,'127.0.0.1',()=>console.log('Zephyra API running at http://127.0.0.1:4000/api/health'))
+}
