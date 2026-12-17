@@ -38,12 +38,6 @@ export async function handleAuth(req, res, send) {
     .split('?')[0]
     .slice('/api/auth/'.length)
 
-  if (path === 'carbon') {
-    const { carbon } = await import('./carbon.mjs')
-    return carbon(req, send, origins)
-  }
-
-  if (path === 'saved') return (await import('./saved.mjs')).saved(req,send,origins)
   if (!['me', 'register', 'login', 'logout'].includes(path)) {
     return send(404, {
       error: 'Unknown endpoint'
